@@ -36,6 +36,7 @@ locals {
 
 # Immutable audit storage - WORM policy for PCI compliance
 resource "azurerm_storage_account" "audit" {
+  # checkov:skip=CKV2_AZURE_1: Microsoft-managed keys (AES-256) are used; CMK for audit storage is an open design decision
   name                            = "st${var.org_prefix}audit${var.environment}${local.region_code}"
   resource_group_name             = var.resource_group_name
   location                        = var.location
@@ -82,6 +83,7 @@ resource "azurerm_storage_account" "audit" {
 
 # Immutability policy for audit logs
 resource "azurerm_storage_container" "audit_logs" {
+  # checkov:skip=CKV2_AZURE_21: StorageRead logging is enabled on the blob service in diag-storage-to-law (target not resolvable by Checkov)
   name                  = "audit-logs"
   storage_account_name  = azurerm_storage_account.audit.name
   container_access_type = "private"

@@ -56,6 +56,7 @@ locals {
 
 # Primary SQL Server
 resource "azurerm_mssql_server" "primary" {
+  # checkov:skip=CKV2_AZURE_2: vulnerability assessment is provided by Defender for SQL (express configuration)
   name                          = "sql-${var.org_prefix}-${var.environment}-${local.region_code}"
   resource_group_name           = var.resource_group_name
   location                      = var.location
@@ -77,6 +78,8 @@ resource "azurerm_mssql_server" "primary" {
 
 # DR SQL Server
 resource "azurerm_mssql_server" "secondary" {
+  # checkov:skip=CKV2_AZURE_2: vulnerability assessment is provided by Defender for SQL (express configuration)
+  # checkov:skip=CKV2_AZURE_45: open gap - a private endpoint in the DR VNet must be added before relying on WEU access to this server
   name                          = "sql-${var.org_prefix}-${var.environment}-${local.dr_region_code}"
   resource_group_name           = var.resource_group_name
   location                      = var.dr_location

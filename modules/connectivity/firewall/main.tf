@@ -110,6 +110,7 @@ resource "azurerm_firewall_policy" "this" {
 }
 
 resource "azurerm_firewall" "this" {
+  # checkov:skip=CKV_AZURE_216: threat intelligence mode is Deny on the attached firewall policy
   name                = "fw-${var.org_prefix}-${var.environment}-${local.region_code}"
   location            = var.location
   resource_group_name = var.resource_group_name
