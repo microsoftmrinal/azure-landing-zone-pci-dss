@@ -1,0 +1,27 @@
+# Staging: prod-equivalent, both regions, Front Door, dual tunnels. Copy to terraform.tfvars.
+# DO NOT commit real values. Use test/UAT endpoints for Verifone and the bank, never live cardholder data.
+connectivity_subscription_id = "00000000-0000-0000-0000-000000000000"
+cde_subscription_id          = "00000000-0000-0000-0000-000000000000"
+
+log_analytics_workspace_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-mgmt-stg-neu/providers/Microsoft.OperationalInsights/workspaces/<workspace-name>"
+
+hsm_admin_object_ids = ["00000000-0000-0000-0000-000000000000"]
+sql_admin_object_id  = "00000000-0000-0000-0000-000000000000"
+
+# FQDN on the staging IIS certificate (must cover both regions).
+app_origin_hostname = "app.stg.example.com"
+
+# Dual tunnels: the client test device terminates one tunnel on each regional gateway.
+# client_vpn_gateway_ip_neu = "203.0.113.10"
+# client_vpn_gateway_ip_weu = "203.0.113.10"
+# client_vpn_address_spaces = ["192.168.0.0/24"]
+# vpn_shared_key_neu / vpn_shared_key_weu: pass as TF_VAR_*; do not put them in this file.
+
+# Verifone test ranges (inbound to the app over VPN) and bank UAT endpoint (outbound from the app).
+# client_b_inbound_prefixes     = ["192.168.10.0/24"]
+# client_a_destination_prefixes = ["203.0.113.20/32"]
+# client_a_destination_ports    = ["443"]
+# client_a_egress_public_ip_id_neu = "/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.Network/publicIPAddresses/pip-clientA-nat-egress-stg-neu"
+# client_a_egress_public_ip_id_weu = "/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.Network/publicIPAddresses/pip-clientA-nat-egress-stg-weu"
+
+# vm_admin_password is passed as TF_VAR_vm_admin_password.

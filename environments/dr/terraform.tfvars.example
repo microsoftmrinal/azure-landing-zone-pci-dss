@@ -24,6 +24,11 @@ app_port = 8082
 # Separate West Europe reserved public IP for Client A (Client A must allow-list it in advance).
 # client_a_egress_public_ip_id  = "/subscriptions/<id>/resourceGroups/<rg>/providers/Microsoft.Network/publicIPAddresses/pip-clientA-nat-egress-weu"
 
+# Cross-region link to North Europe (values from environments/prod outputs).
+# peer_hub_vnet_id         = "<prod hub_vnet_id>"
+# peer_firewall_private_ip = "<prod firewall_private_ip>"
+# peer_cde_prefixes        = ["10.10.0.0/16"]
+
 # Remote VPN device for the West Europe tunnel (leave unset for a gateway-only deploy).
 # on_prem_gateway_ip     = "203.0.113.10"
 # on_prem_address_spaces = ["192.168.0.0/24"]

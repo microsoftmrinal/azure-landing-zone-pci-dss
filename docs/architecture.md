@@ -20,6 +20,9 @@ Requirements:
 - Client B initiates inbound connections over VPN.
 - The application also connects to Managed HSM.
 - Both regions need a working application and a tested recovery process.
+- Inbound (Verifone) and outbound (bank) connectivity fail over independently, including
+  the case where inbound works and outbound fails.
+- Staging is a replica of prod, including Front Door and dual VPN tunnels.
 
 **Repository status:** Terraform (`environments/prod`, `environments/dr`) and Bicep
 now deploy, per region: a Windows Server 2022 IIS VM (Trusted Launch, CMK-encrypted
@@ -33,8 +36,10 @@ route table.
 
 Not implemented in code (operational or owner decisions): NAT Gateway on
 `AzureFirewallSubnet` (see the Client A section), private DNS failover automation,
-worker lease/fencing, state and HSM recovery between regions, certificates and the
-IIS site binding on 8082, and the Front Door private endpoint approvals.
+worker lease/fencing, the app-level egress relay, health rows and circuit breaker, state
+and HSM recovery between regions, certificates and the IIS site binding on 8082, and the
+Front Door private endpoint approvals. The NEU-WEU cross-region link, the staging stack and
+the WEU SQL private endpoint are Terraform only; Bicep does not have them yet.
 
 ## Design Decisions
 
@@ -252,6 +257,104 @@ network-policy configuration are required if inspection is mandated. Account for
 TLS inspection compatibility; do not assume certificate-pinned or mutually
 authenticated connections tolerate decryption.
 
+## Verifone, the App and the Bank: Directional Failover
+
+Naming used in this repository: **Client B = Verifone** (initiates inbound over VPN),
+**the app** (IIS plus the custom process) and **Client A = the bank** (the app
+initiates outbound). Azure SQL is assumed to be the central state store.
+
+Inbound and outbound are separate failure domains. A tunnel or firewall failing in
+one direction says nothing about the other, so each is detected and failed over on
+its own.
+
+| Direction | Normal path | Who detects failure | Failover target |
+|-----------|-------------|---------------------|-----------------|
+| Verifone -> app | Verifone -> NEU VPN gateway -> NEU firewall -> NEU ILB:8082 | **Verifone's device/client** (Azure cannot move an inbound IPsec tunnel) | WEU VPN gateway -> WEU firewall -> WEU ILB:8082. Verifone must hold both tunnels and both private app addresses/FQDN |
+| App -> bank | NEU app -> NEU firewall -> bank (NEU egress IP) | **The app** (connect/response failures, bank heartbeat) | WEU egress: relay through the WEU app, or hand over via a SQL outbox |
+| App -> SQL | NEU app -> SQL private endpoint (failover group) | The app and the failover group | WEU secondary via its own private endpoint after failover |
+
+### Mixed failure: inbound works, outbound fails
+
+If Verifone reaches NEU IIS but the NEU bank path is down, nothing in the network
+fails over: the tunnel is healthy and Front Door probes pass. The app must act:
+
+1. Record the NEU egress failure (circuit breaker with hysteresis, not one timeout).
+2. Send the bank call through WEU instead, using one of two patterns:
+   - **Synchronous relay** (needed when the terminal waits for the bank's answer):
+     NEU app -> NEU firewall -> WEU firewall -> WEU app on 8082 -> WEU firewall -> bank.
+     The repository provides this path (`modules/connectivity/cross-region-link`, firewall
+     rule `allow-cross-region-app-relay`, NSG and Windows Firewall sources). The WEU
+     app must expose an authenticated internal relay endpoint; that endpoint is
+     application work.
+   - **Asynchronous outbox**: NEU writes the request to SQL; whichever region has a
+     healthy bank path leases and sends it. Only suitable where the terminal does not
+     need an immediate bank response.
+3. Keep serving inbound from NEU. Do not fail inbound over just because outbound is down.
+4. When NEU egress recovers, fail back only after a stable period, to avoid flapping.
+
+The matrix below covers every combination:
+
+| NEU in | NEU out | WEU in | WEU out | Behaviour |
+|--------|---------|--------|---------|-----------|
+| up | up | any | any | Normal: NEU in and out |
+| up | down | any | up | NEU accepts, bank call relayed via WEU (or outbox) |
+| down | up | up | any | Verifone moves to WEU in; WEU sends out locally. NEU out is idle |
+| down | down | up | up | Full WEU: Verifone on WEU tunnel, WEU out |
+| up | down | any | down | No bank path. Accept nothing that cannot be completed, or queue to SQL with a clear decline/hold policy agreed with the bank |
+| any | any | down | down | WEU is not available; NEU only. No resilience until WEU recovers |
+
+### What the application must do
+
+The network cannot make these decisions; they need to be in the app design.
+
+- **Network-state awareness.** Maintain four signals, `in/out` for each region, and a
+  health row per region in SQL (region, direction, state, timestamp, epoch). The NEU
+  and WEU instances read each other's rows, so each knows its counterpart's state.
+  Egress health uses active probes of the bank (TCP connect and, if the bank offers
+  one, a heartbeat message) from each region, not only observed transaction failures.
+- **Do not couple probes.** The Front Door and ILB readiness endpoint (`/health`) must
+  report "can I serve", including SQL reachability and at least one working bank path
+  (local or relay). Do not make it fail on local-only egress failure, or a bank outage
+  in NEU removes NEU from Front Door although the relay still works. Expose egress
+  state on a separate endpoint (for example `/health/egress`).
+- **One sender per payment.** Use idempotency keys and a lease with fencing in SQL for
+  each outbound bank call, so a relay and a local retry cannot both send it.
+- **Uncertain outcomes.** If a request may have reached the bank (timeout after send),
+  do not blindly resend through the other region. Query the bank for status or reverse,
+  according to the bank's protocol.
+- **Source IP.** The bank must allow-list the NEU and WEU firewall egress IPs. A relayed
+  call leaves from the WEU IP.
+- **SQL during partial failure.** SQL fails over as a group (automatic, 60 minute
+  grace as configured), independent of the network failover above. While NEU is
+  network-impaired but SQL is still primary in NEU, the WEU app reaches it over the
+  cross-region link on TCP 1433 (opened by the same rule collection). After the
+  group fails over, the WEU app uses the WEU private endpoint
+  (`dr_subnet_id` on the SQL module). The failover group listener name must resolve
+  to the correct private endpoint in each region; that private DNS design is not
+  automated here.
+
+### Questions for the application team
+
+1. Is the bank call synchronous with the Verifone request, and what are the terminal and bank timeouts?
+2. Does the bank support status inquiry or reversal for uncertain outcomes?
+3. Can Verifone's side hold tunnels to both regions and switch targets itself? Over which FQDN/IP?
+4. Can the app expose an authenticated relay endpoint in each region, and keep per-region health rows in SQL?
+5. Which actions are allowed when neither region has a bank path: queue, hold or decline?
+
+## Staging Environment
+
+Staging must be a prod replica so these failure modes can be rehearsed. `environments/staging`
+deploys both regions in one stack: hub, Premium firewall, CDE spoke, HSM and IIS VM per region;
+a VPN gateway per region (one tunnel per gateway to the client test device); the cross-region
+link; private DNS linked to both hubs; the SQL failover group with its WEU private endpoint
+(`deploy_data_platform`); and Front Door Premium with NEU priority 1 and WEU priority 2.
+It uses its own address space (10.101/10.102/10.110/10.120), takes an existing non-production
+Log Analytics workspace, and does not repeat tenant-level governance. Use bank and Verifone
+UAT endpoints and test card data only.
+
+Failure drills to run in staging, using the matrix above: drop the NEU tunnel; block NEU
+egress to the bank while inbound stays healthy; stop NEU IIS; fail the SQL group; fail back.
+
 ## Security Layers
 
 | Layer | Controls |
@@ -408,6 +511,9 @@ Acceptance tests:
       are reconciled without duplicate side effects.
 6. Exercise state/key recovery and controlled failback; record measured RTO/RPO,
       DNS/cache delays, data integrity, and operator evidence.
+7. Block NEU egress to the bank while NEU inbound stays healthy. Verify the app
+      relays through WEU (or the outbox drains), the WEU egress IP is accepted by the
+      bank, no payment is sent twice, and Front Door keeps NEU in rotation.
 
 ## Microsoft Guidance
 

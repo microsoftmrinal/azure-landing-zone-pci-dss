@@ -109,6 +109,7 @@ module "firewall_dr" {
   client_a_destination_prefixes = var.client_a_destination_prefixes
   client_a_destination_ports    = var.client_a_destination_ports
   client_a_egress_public_ip_id  = var.client_a_egress_public_ip_id
+  peer_cde_prefixes             = var.peer_cde_prefixes
 }
 
 module "spoke_cde_dr" {
@@ -129,7 +130,8 @@ module "spoke_cde_dr" {
   use_remote_gateways         = var.deploy_vpn_gateway
   management_inbound_prefixes = ["10.2.0.0/16"]
   app_port                    = var.app_port
-  app_inbound_prefixes        = var.client_b_inbound_prefixes
+  app_inbound_prefixes        = concat(var.client_b_inbound_prefixes, var.peer_cde_prefixes)
+  peer_cde_prefixes           = var.peer_cde_prefixes
   common_tags                 = var.common_tags
 
   depends_on = [module.hub_dr]
@@ -175,6 +177,27 @@ resource "azurerm_subnet_route_table_association" "gateway_dr" {
   route_table_id = azurerm_route_table.gateway_dr[0].id
 }
 
+# Private NEU <-> WEU path. Set the peer_* variables from the environments/prod outputs.
+module "cross_region_dr" {
+  source = "../../modules/connectivity/cross-region-link"
+  count  = var.peer_hub_vnet_id == null ? 0 : 1
+
+  providers = {
+    azurerm = azurerm.connectivity
+  }
+
+  resource_group_name      = module.hub_dr.resource_group_name
+  location                 = "westeurope"
+  org_prefix               = var.org_prefix
+  environment              = var.environment
+  hub_vnet_name            = module.hub_dr.vnet_name
+  firewall_subnet_id       = module.hub_dr.firewall_subnet_id
+  peer_hub_vnet_id         = var.peer_hub_vnet_id
+  peer_firewall_private_ip = var.peer_firewall_private_ip
+  peer_cde_prefixes        = var.peer_cde_prefixes
+  common_tags              = var.common_tags
+}
+
 # Key platform in West Europe. The disk encryption set must be in the same region as the VM.
 # Independent HSM/Key Vault: key recovery between regions is a separate design decision.
 module "hsm_dr" {
@@ -214,7 +237,7 @@ module "compute_cde_dr" {
   admin_password              = var.vm_admin_password
   disk_encryption_set_id      = module.hsm_dr[0].disk_encryption_set_id
   app_port                    = var.app_port
-  app_allowed_source_prefixes = concat(module.spoke_cde_dr.private_link_service_subnet_prefixes, var.client_b_inbound_prefixes)
+  app_allowed_source_prefixes = concat(module.spoke_cde_dr.private_link_service_subnet_prefixes, var.client_b_inbound_prefixes, var.peer_cde_prefixes)
   log_analytics_workspace_id  = var.log_analytics_workspace_id
   common_tags                 = var.common_tags
 
@@ -309,6 +332,39 @@ variable "vm_admin_password" {
   type        = string
   sensitive   = true
   default     = null
+}
+
+variable "peer_hub_vnet_id" {
+  description = "North Europe hub VNet ID (environments/prod output hub_vnet_id). Null = no NEU <-> WEU private path."
+  type        = string
+  default     = null
+}
+
+variable "peer_firewall_private_ip" {
+  description = "North Europe firewall private IP (environments/prod output firewall_private_ip). Required with peer_hub_vnet_id."
+  type        = string
+  default     = null
+}
+
+variable "peer_cde_prefixes" {
+  description = "North Europe CDE spoke prefixes. Opens app_port between the regional CDE spokes through both firewalls."
+  type        = list(string)
+  default     = []
+}
+
+output "hub_vnet_id" {
+  description = "West Europe hub VNet ID. Pass to environments/prod as peer_hub_vnet_id."
+  value       = module.hub_dr.vnet_id
+}
+
+output "firewall_private_ip" {
+  description = "West Europe firewall private IP. Pass to environments/prod as peer_firewall_private_ip."
+  value       = module.firewall_dr.private_ip_address
+}
+
+output "private_endpoints_subnet_id" {
+  description = "West Europe private endpoint subnet. Pass to environments/prod as dr_private_endpoints_subnet_id."
+  value       = module.spoke_cde_dr.private_endpoints_subnet_id
 }
 
 output "private_link_service_id" {

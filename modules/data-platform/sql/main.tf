@@ -45,6 +45,12 @@ variable "dns_zone_id" {
   type = string
 }
 
+variable "dr_subnet_id" {
+  description = "West Europe private endpoint subnet for the secondary server. Null = no DR private endpoint (WEU app cannot reach the secondary after failover)."
+  type        = string
+  default     = null
+}
+
 variable "common_tags" {
   type = map(string)
 }
@@ -199,6 +205,28 @@ resource "azurerm_private_endpoint" "sql" {
 
   private_dns_zone_group {
     name                 = "dns-zone-group-sql"
+    private_dns_zone_ids = [var.dns_zone_id]
+  }
+}
+
+# Secondary server private endpoint in the DR VNet. After a failover the WEU app reaches SQL through this.
+resource "azurerm_private_endpoint" "sql_dr" {
+  count               = var.dr_subnet_id == null ? 0 : 1
+  name                = "pe-sql-${var.org_prefix}-${var.environment}-${local.dr_region_code}"
+  location            = var.dr_location
+  resource_group_name = var.resource_group_name
+  subnet_id           = var.dr_subnet_id
+  tags                = var.common_tags
+
+  private_service_connection {
+    name                           = "psc-sql-dr"
+    private_connection_resource_id = azurerm_mssql_server.secondary.id
+    subresource_names              = ["sqlServer"]
+    is_manual_connection           = false
+  }
+
+  private_dns_zone_group {
+    name                 = "dns-zone-group-sql-dr"
     private_dns_zone_ids = [var.dns_zone_id]
   }
 }

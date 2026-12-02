@@ -67,6 +67,12 @@ variable "client_a_egress_public_ip_id" {
   default     = null
 }
 
+variable "peer_cde_prefixes" {
+  description = "CDE spoke prefixes in the other region. Allows app-to-app relay on app_port in both directions (egress relay when local Client A egress fails). Empty = no rule."
+  type        = list(string)
+  default     = []
+}
+
 locals {
   region_code = var.location == "northeurope" ? "neu" : "weu"
 }
@@ -227,6 +233,41 @@ resource "azurerm_firewall_policy_rule_collection_group" "cde_rules" {
         source_addresses      = var.cde_address_prefixes
         destination_addresses = var.client_a_destination_prefixes
         destination_ports     = var.client_a_destination_ports
+      }
+    }
+  }
+
+  # Cross-region app relay: local app -> peer-region app and back, inspected by both firewalls.
+  dynamic "network_rule_collection" {
+    for_each = length(var.peer_cde_prefixes) > 0 && length(var.cde_address_prefixes) > 0 ? [1] : []
+    content {
+      name     = "allow-cross-region-app-relay"
+      priority = 130
+      action   = "Allow"
+
+      rule {
+        name                  = "local-cde-to-peer-cde"
+        protocols             = ["TCP"]
+        source_addresses      = var.cde_address_prefixes
+        destination_addresses = var.peer_cde_prefixes
+        destination_ports     = [tostring(var.app_port)]
+      }
+
+      rule {
+        name                  = "peer-cde-to-local-cde"
+        protocols             = ["TCP"]
+        source_addresses      = var.peer_cde_prefixes
+        destination_addresses = var.cde_address_prefixes
+        destination_ports     = [tostring(var.app_port)]
+      }
+
+      # Peer-region app reaching the SQL private endpoint in this region (primary before failover).
+      rule {
+        name                  = "peer-cde-to-local-sql"
+        protocols             = ["TCP"]
+        source_addresses      = var.peer_cde_prefixes
+        destination_addresses = var.cde_address_prefixes
+        destination_ports     = ["1433"]
       }
     }
   }

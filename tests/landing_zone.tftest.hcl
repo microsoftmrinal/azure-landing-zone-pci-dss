@@ -233,6 +233,62 @@ run "validate_firewall_client_a_and_b_rules" {
   }
 }
 
+run "validate_firewall_cross_region_relay_rule" {
+  command = plan
+
+  module {
+    source = "./modules/connectivity/firewall"
+  }
+
+  variables {
+    resource_group_name        = "rg-test"
+    location                   = "northeurope"
+    firewall_subnet_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/AzureFirewallSubnet"
+    log_analytics_workspace_id = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.OperationalInsights/workspaces/law"
+    org_prefix                 = "test"
+    environment                = "test"
+    cde_address_prefixes       = ["10.10.0.0/16"]
+    peer_cde_prefixes          = ["10.20.0.0/16"]
+    common_tags                = { Environment = "Test" }
+  }
+
+  assert {
+    condition     = contains([for c in azurerm_firewall_policy_rule_collection_group.cde_rules.network_rule_collection : c.name], "allow-cross-region-app-relay")
+    error_message = "Firewall must allow app-to-app relay between the regional CDE spokes"
+  }
+}
+
+run "validate_cross_region_link_routes_peer_cde_via_peer_firewall" {
+  command = plan
+
+  module {
+    source = "./modules/connectivity/cross-region-link"
+  }
+
+  variables {
+    resource_group_name      = "rg-test"
+    location                 = "northeurope"
+    org_prefix               = "test"
+    environment              = "test"
+    hub_vnet_name            = "vnet-hub-test-neu"
+    firewall_subnet_id       = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/AzureFirewallSubnet"
+    peer_hub_vnet_id         = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet-hub-test-weu"
+    peer_firewall_private_ip = "10.2.0.4"
+    peer_cde_prefixes        = ["10.20.0.0/16"]
+    common_tags              = { Environment = "Test" }
+  }
+
+  assert {
+    condition     = azurerm_virtual_network_peering.hub_to_peer_hub.allow_forwarded_traffic
+    error_message = "Hub peering must allow forwarded traffic so the peer firewall can relay"
+  }
+
+  assert {
+    condition     = one([for r in azurerm_route_table.firewall.route : r.next_hop_in_ip_address]) == "10.2.0.4"
+    error_message = "Peer CDE prefix must route to the peer firewall"
+  }
+}
+
 run "validate_firewall_has_no_client_rules_by_default" {
   command = plan
 

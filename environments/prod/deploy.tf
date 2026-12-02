@@ -90,6 +90,7 @@ module "firewall_primary" {
   client_a_destination_prefixes = var.client_a_destination_prefixes
   client_a_destination_ports    = var.client_a_destination_ports
   client_a_egress_public_ip_id  = var.client_a_egress_public_ip_id
+  peer_cde_prefixes             = var.peer_cde_prefixes
 }
 
 module "spoke_cde_primary" {
@@ -110,7 +111,8 @@ module "spoke_cde_primary" {
   use_remote_gateways         = var.deploy_vpn_gateway
   management_inbound_prefixes = var.hub_address_space_primary
   app_port                    = var.app_port
-  app_inbound_prefixes        = var.client_b_inbound_prefixes
+  app_inbound_prefixes        = concat(var.client_b_inbound_prefixes, var.peer_cde_prefixes)
+  peer_cde_prefixes           = var.peer_cde_prefixes
   common_tags                 = var.common_tags
 
   # Ensure the hub VPN gateway is fully provisioned before the spoke peering
@@ -162,6 +164,28 @@ resource "azurerm_subnet_route_table_association" "gateway" {
   provider       = azurerm.connectivity
   subnet_id      = module.hub_primary.gateway_subnet_id
   route_table_id = azurerm_route_table.gateway[0].id
+}
+
+# Private NEU <-> WEU path (app relay, SQL failover traffic). Set the peer_* variables from the
+# environments/dr outputs; the DR stack does the same in reverse.
+module "cross_region_primary" {
+  source = "../../modules/connectivity/cross-region-link"
+  count  = var.peer_hub_vnet_id == null ? 0 : 1
+
+  providers = {
+    azurerm = azurerm.connectivity
+  }
+
+  resource_group_name      = module.hub_primary.resource_group_name
+  location                 = var.primary_location
+  org_prefix               = var.org_prefix
+  environment              = var.environment
+  hub_vnet_name            = module.hub_primary.vnet_name
+  firewall_subnet_id       = module.hub_primary.firewall_subnet_id
+  peer_hub_vnet_id         = var.peer_hub_vnet_id
+  peer_firewall_private_ip = var.peer_firewall_private_ip
+  peer_cde_prefixes        = var.peer_cde_prefixes
+  common_tags              = var.common_tags
 }
 
 module "dns" {
@@ -216,7 +240,7 @@ module "compute_cde" {
   admin_password              = var.vm_admin_password
   disk_encryption_set_id      = module.hsm[0].disk_encryption_set_id
   app_port                    = var.app_port
-  app_allowed_source_prefixes = concat(module.spoke_cde_primary.private_link_service_subnet_prefixes, var.client_b_inbound_prefixes)
+  app_allowed_source_prefixes = concat(module.spoke_cde_primary.private_link_service_subnet_prefixes, var.client_b_inbound_prefixes, var.peer_cde_prefixes)
   log_analytics_workspace_id  = module.sentinel.workspace_id
   common_tags                 = var.common_tags
 
@@ -244,6 +268,7 @@ module "sql" {
   key_vault_key_id           = module.hsm[0].tde_key_id
   log_analytics_workspace_id = module.sentinel.workspace_id
   dns_zone_id                = module.dns.sql_dns_zone_id
+  dr_subnet_id               = var.dr_private_endpoints_subnet_id
   common_tags                = var.common_tags
 
   depends_on = [module.hsm]

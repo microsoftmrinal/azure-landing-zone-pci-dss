@@ -123,6 +123,34 @@ After apply:
 - [ ] Client A connection succeeds from each region from an allow-listed source IP
 - [ ] WAF and firewall logs confirmed in Sentinel
 
+### Phase 3b: Cross-region link (NEU <-> WEU)
+
+Gives the app in one region a private, firewall-inspected path to the other region (bank-call relay on `app_port`, WEU app to the NEU SQL private endpoint on 1433). Both stacks create their own half of the peering and routes, so apply both:
+
+```bash
+# values come from the other stack's outputs
+cd environments/dr   && terraform apply -var peer_hub_vnet_id=<prod hub_vnet_id> -var peer_firewall_private_ip=<prod firewall_private_ip> -var 'peer_cde_prefixes=["10.10.0.0/16"]'
+cd environments/prod && terraform apply -var peer_hub_vnet_id=<dr hub_vnet_id>   -var peer_firewall_private_ip=<dr firewall_private_ip>   -var 'peer_cde_prefixes=["10.20.0.0/16"]' -var dr_private_endpoints_subnet_id=<dr private_endpoints_subnet_id>
+```
+
+Set the same values in each `terraform.tfvars` so later applies keep them.
+
+**Exit Criteria:**
+- [ ] From the NEU VM, TCP 8082 to the WEU ILB succeeds, and the reverse; both firewalls log the flow
+- [ ] From the WEU VM, TCP 1433 to the NEU SQL private endpoint succeeds (data platform deployed)
+
+### Staging (prod replica)
+
+`environments/staging` deploys both regions, Front Door, a VPN tunnel per regional gateway, the cross-region link and the SQL failover group in one stack. It reuses the prod modules with its own address space and takes an existing non-production Log Analytics workspace.
+
+```bash
+cd environments/staging
+cp terraform.tfvars.example terraform.tfvars   # fill in; secrets via TF_VAR_*
+terraform init && terraform plan && terraform apply
+```
+
+Then approve the Front Door private endpoint connections on both Private Link Services (`private_link_service_ids` output), configure Verifone's test device with both tunnels, and have the bank allow-list `firewall_public_ips` for its UAT endpoint. Use test data only. The failure drills are listed in [architecture.md](architecture.md#staging-environment).
+
 ### Phase 4: Validation & Go-live
 
 1. Run Defender for Cloud PCI DSS v4 compliance assessment

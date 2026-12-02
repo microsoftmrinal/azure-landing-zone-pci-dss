@@ -21,6 +21,9 @@ Azure Landing Zone for a **PCI DSS v4.0 Cardholder Data Environment (CDE)** usin
 | 8 | **If NEU VPN fails, clients use WEU VPN** | A VPN gateway, firewall and spoke in each region; tunnels to both must be configured with the partner | Gateways implemented; routing/BGP choice is **Operational** |
 | 9 | **If NEU VM fails, do clients move to WEU?** | Public clients: yes, via Front Door. VPN clients: no, not automatically. Use a private DNS name repointed to the WEU load balancer | **Operational** (see [docs/architecture.md](docs/architecture.md)) |
 | 10 | **App must start work in WEU if NEU is down** | Application installed in both regions; only one region may process at a time (lease with fencing, idempotent payments) | **Operational** (application design) |
+| 11 | **Inbound (Verifone) and outbound (bank) fail over independently** | Verifone holds tunnels to both regional gateways and fails over itself; the app moves bank calls to WEU when NEU egress fails. See [directional failover](docs/architecture.md#verifone-the-app-and-the-bank-directional-failover) | Network path implemented; client failover and app logic are **Operational** |
+| 12 | **Inbound works but outbound fails** | NEU-WEU cross-region link (`modules/connectivity/cross-region-link`) and firewall relay rule let NEU relay the bank call through the WEU app; SQL outbox is the async alternative | Network path implemented (Terraform); relay endpoint, health rows and circuit breaker are **Operational** (application design) |
+| 13 | **Staging mirrors prod** | `environments/staging`: both regions, Front Door, a VPN tunnel per regional gateway, SQL failover group | Implemented (Terraform), not deployed |
 
 Questions answered in detail: when the firewall needs another public IP, why Front Door does not go through the firewall, and which failover mechanism applies to which failure are in [docs/architecture.md](docs/architecture.md).
 

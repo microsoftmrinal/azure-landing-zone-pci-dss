@@ -54,6 +54,12 @@ variable "app_inbound_prefixes" {
   default     = []
 }
 
+variable "peer_cde_prefixes" {
+  description = "Other region's CDE prefixes allowed to reach the SQL private endpoint (TCP 1433) in this spoke. Empty = none."
+  type        = list(string)
+  default     = []
+}
+
 variable "common_tags" {
   type = map(string)
 }
@@ -227,6 +233,34 @@ resource "azurerm_network_security_group" "private_endpoints" {
   location            = azurerm_resource_group.spoke.location
   resource_group_name = azurerm_resource_group.spoke.name
   tags                = var.common_tags
+
+  # Private endpoint network policies are enabled, so the implicit VNet allow is overridden by the deny below.
+  security_rule {
+    name                       = "AllowPrivateEndpointFromCompute"
+    priority                   = 100
+    direction                  = "Inbound"
+    access                     = "Allow"
+    protocol                   = "Tcp"
+    source_port_range          = "*"
+    destination_port_ranges    = ["443", "1433"]
+    source_address_prefixes    = azurerm_subnet.compute.address_prefixes
+    destination_address_prefix = "*"
+  }
+
+  dynamic "security_rule" {
+    for_each = length(var.peer_cde_prefixes) > 0 ? [1] : []
+    content {
+      name                       = "AllowSqlFromPeerRegion"
+      priority                   = 110
+      direction                  = "Inbound"
+      access                     = "Allow"
+      protocol                   = "Tcp"
+      source_port_range          = "*"
+      destination_port_range     = "1433"
+      source_address_prefixes    = var.peer_cde_prefixes
+      destination_address_prefix = "*"
+    }
+  }
 
   security_rule {
     name                       = "DenyAllInbound"

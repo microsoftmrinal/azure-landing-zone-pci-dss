@@ -233,3 +233,28 @@ variable "vm_admin_password" {
   sensitive   = true
   default     = null
 }
+
+# --- Cross-region link (values come from the environments/dr outputs) ---
+variable "peer_hub_vnet_id" {
+  description = "West Europe hub VNet ID (environments/dr output hub_vnet_id). Null = no NEU <-> WEU private path."
+  type        = string
+  default     = null
+}
+
+variable "peer_firewall_private_ip" {
+  description = "West Europe firewall private IP (environments/dr output firewall_private_ip). Required with peer_hub_vnet_id."
+  type        = string
+  default     = null
+}
+
+variable "peer_cde_prefixes" {
+  description = "West Europe CDE spoke prefixes. Opens app_port between the regional CDE spokes through both firewalls."
+  type        = list(string)
+  default     = []
+}
+
+variable "dr_private_endpoints_subnet_id" {
+  description = "West Europe private endpoint subnet (environments/dr output private_endpoints_subnet_id). Adds the SQL secondary private endpoint when the data platform is deployed."
+  type        = string
+  default     = null
+}
