@@ -36,7 +36,20 @@ az login
 .\scripts\Deploy-LandingZone.ps1 -Action Apply -Environment dr
 .\scripts\Deploy-LandingZone.ps1 -Action ApproveFrontDoor
 .\scripts\Deploy-LandingZone.ps1 -Action ShowClientIPs
+.\scripts\Deploy-LandingZone.ps1 -Action VpnStatus
 .\scripts\Deploy-LandingZone.ps1 -Action Test
+
+# Cross-region link (apply both stacks first; each reads the other's outputs)
+.\scripts\Deploy-LandingZone.ps1 -Action Plan -Environment dr   -LinkRegions
+.\scripts\Deploy-LandingZone.ps1 -Action Apply -Environment dr
+.\scripts\Deploy-LandingZone.ps1 -Action Plan -Environment prod -LinkRegions
+.\scripts\Deploy-LandingZone.ps1 -Action Apply -Environment prod
+
+# Staging (prod replica, both regions); -PromptForVpnKey asks for one key per regional tunnel
+.\scripts\Deploy-LandingZone.ps1 -Action Plan  -Environment staging -PromptForVpnKey
+.\scripts\Deploy-LandingZone.ps1 -Action Apply -Environment staging
+.\scripts\Deploy-LandingZone.ps1 -Action ApproveFrontDoor -Environment staging
+.\scripts\Deploy-LandingZone.ps1 -Action VpnStatus -Environment staging
 ```
 
 Use `-WhatIf` to preview Apply and ApproveFrontDoor, and `Get-Help .\scripts\Deploy-LandingZone.ps1 -Full` for all options. The phase-by-phase commands follow for teams that prefer to run Terraform directly.
@@ -133,7 +146,7 @@ cd environments/dr   && terraform apply -var peer_hub_vnet_id=<prod hub_vnet_id>
 cd environments/prod && terraform apply -var peer_hub_vnet_id=<dr hub_vnet_id>   -var peer_firewall_private_ip=<dr firewall_private_ip>   -var 'peer_cde_prefixes=["10.20.0.0/16"]' -var dr_private_endpoints_subnet_id=<dr private_endpoints_subnet_id>
 ```
 
-Set the same values in each `terraform.tfvars` so later applies keep them.
+Set the same values in each `terraform.tfvars` so later applies keep them. The script does this wiring for you with `-LinkRegions` (see above); values set in tfvars take precedence.
 
 **Exit Criteria:**
 - [ ] From the NEU VM, TCP 8082 to the WEU ILB succeeds, and the reverse; both firewalls log the flow
@@ -148,6 +161,15 @@ cd environments/staging
 cp terraform.tfvars.example terraform.tfvars   # fill in; secrets via TF_VAR_*
 terraform init && terraform plan && terraform apply
 ```
+
+Or with the script, which prompts securely for the VM password and one VPN key per regional tunnel:
+
+```powershell
+.\scripts\Deploy-LandingZone.ps1 -Action Plan -Environment staging -PromptForVpnKey
+.\scripts\Deploy-LandingZone.ps1 -Action Apply -Environment staging
+```
+
+`-Action VpnStatus` shows whether each regional tunnel is up (the inbound path for Verifone).
 
 Then approve the Front Door private endpoint connections on both Private Link Services (`private_link_service_ids` output), configure Verifone's test device with both tunnels, and have the bank allow-list `firewall_public_ips` for its UAT endpoint. Use test data only. The failure drills are listed in [architecture.md](architecture.md#staging-environment).
 

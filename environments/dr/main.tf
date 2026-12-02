@@ -367,6 +367,16 @@ output "private_endpoints_subnet_id" {
   value       = module.spoke_cde_dr.private_endpoints_subnet_id
 }
 
+output "cde_address_space" {
+  description = "West Europe CDE spoke prefixes. Passed to environments/prod as peer_cde_prefixes."
+  value       = ["10.20.0.0/16"]
+}
+
+output "vpn_gateway_id" {
+  description = "Resource ID of the West Europe VPN Gateway. Null when deploy_vpn_gateway = false."
+  value       = module.hub_dr.vpn_gateway_id
+}
+
 output "private_link_service_id" {
   description = "West Europe Private Link Service. Pass to environments/prod as dr_private_link_service_id and approve the Front Door connection here."
   value       = try(module.compute_cde_dr[0].private_link_service_id, null)

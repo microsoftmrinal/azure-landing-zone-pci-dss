@@ -6,13 +6,16 @@
     One script for the common tasks, run in this order:
 
       Check             Verify PowerShell, Azure CLI sign-in, Terraform version and the tfvars file.
-      Init              terraform init for the chosen environment (prod = North Europe, dr = West Europe).
+      Init              terraform init for the chosen environment (prod = North Europe, dr = West Europe,
+                        staging = prod replica, both regions in one stack).
       Validate          terraform fmt -check and terraform validate (no Azure calls, no state).
-      Plan              terraform plan, saved to a plan file.
+      Plan              terraform plan, saved to a plan file. With -LinkRegions (prod or dr) the NEU <-> WEU
+                        cross-region link is wired from the other stack's outputs.
       Apply             terraform apply of the saved plan (asks for confirmation).
       ApproveFrontDoor  Approve the pending Front Door private endpoint connections on the
                         North Europe and West Europe Private Link Services.
-      ShowClientIPs     List the firewall egress public IPs that Client A must allow-list.
+      ShowClientIPs     List the firewall egress public IPs that Client A (the bank) must allow-list.
+      VpnStatus         Show the VPN tunnel state per region (the inbound path for Client B / Verifone).
       Test              Call the public Front Door endpoint and report the HTTP status.
 
     Secrets are never written to disk by this script. The VM admin password (and optional VPN shared key)
@@ -29,11 +32,28 @@
       7. .\Deploy-LandingZone.ps1 -Action ShowClientIPs   (send the list to Client A)
       8. .\Deploy-LandingZone.ps1 -Action Test
 
+    Cross-region link (NEU <-> WEU app relay and WEU access to SQL), after both stacks exist:
+      .\Deploy-LandingZone.ps1 -Action Plan -Environment dr   -LinkRegions ; ... -Action Apply -Environment dr
+      .\Deploy-LandingZone.ps1 -Action Plan -Environment prod -LinkRegions ; ... -Action Apply -Environment prod
+
+    Staging (prod replica: both regions, Front Door, a VPN tunnel per regional gateway):
+      .\Deploy-LandingZone.ps1 -Action Plan  -Environment staging -PromptForVpnKey
+      .\Deploy-LandingZone.ps1 -Action Apply -Environment staging
+      .\Deploy-LandingZone.ps1 -Action ApproveFrontDoor -Environment staging
+      .\Deploy-LandingZone.ps1 -Action VpnStatus -Environment staging
+
 .PARAMETER Action
     The task to run. Default: Check.
 
 .PARAMETER Environment
-    prod (North Europe, hub/spoke, Front Door) or dr (West Europe warm standby). Default: prod.
+    prod (North Europe, hub/spoke, Front Door), dr (West Europe warm standby) or staging (prod replica with both
+    regions in one stack). Default: prod. ApproveFrontDoor, ShowClientIPs, VpnStatus and Test act on prod and dr
+    together, or on staging alone when -Environment staging is used.
+
+.PARAMETER LinkRegions
+    With Plan on prod or dr, connect the stack to the other region (hub peering, firewall relay rule, routes, and
+    the SQL secondary private endpoint) using the other stack's outputs. Apply the other stack first so its outputs
+    exist. Values are passed as process environment variables; a value set in tfvars takes precedence.
 
 .PARAMETER VarFile
     Path to a tfvars file. Default: environments\<Environment>\terraform.tfvars.
@@ -46,7 +66,8 @@
     Optional pre-shared key for the site-to-site VPN tunnel. Prompted for only when -PromptForVpnKey is used.
 
 .PARAMETER PromptForVpnKey
-    Ask for the VPN pre-shared key securely.
+    Ask for the VPN pre-shared key securely. With -Environment staging it asks for the North Europe and West Europe
+    keys separately (one tunnel per regional gateway).
 
 .PARAMETER TerraformPath
     Terraform executable. Default: terraform (from PATH).
@@ -82,11 +103,13 @@
 #Requires -Version 5.1
 [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
 param(
-    [ValidateSet('Check', 'Init', 'Validate', 'Plan', 'Apply', 'ApproveFrontDoor', 'ShowClientIPs', 'Test')]
+    [ValidateSet('Check', 'Init', 'Validate', 'Plan', 'Apply', 'ApproveFrontDoor', 'ShowClientIPs', 'VpnStatus', 'Test')]
     [string]$Action = 'Check',
 
-    [ValidateSet('prod', 'dr')]
+    [ValidateSet('prod', 'dr', 'staging')]
     [string]$Environment = 'prod',
+
+    [switch]$LinkRegions,
 
     [string]$VarFile,
 
@@ -150,6 +173,45 @@ function Get-TerraformOutput {
     finally { Pop-Location }
 }
 
+function Get-TerraformOutputJson {
+    # Returns a parsed JSON output (list or map), or $null if the stack has no state or the output is null.
+    param([string]$Directory, [string]$Name)
+    if (-not (Test-Path $Directory)) { return $null }
+    Push-Location $Directory
+    try {
+        $value = & $TerraformPath output -json $Name 2>$null
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace(($value -join ''))) { return $null }
+        return (($value -join "`n") | ConvertFrom-Json)
+    }
+    catch { return $null }
+    finally { Pop-Location }
+}
+
+function Set-PeerEnvironment {
+    # Wires this region's stack to the other one (hub peering, relay rule, routes, SQL secondary private endpoint).
+    # Values are passed as TF_VAR_* process variables because Windows PowerShell 5.1 mangles quotes in -var lists.
+    $otherDir = Join-Path $script:EnvRoot ($(if ($Environment -eq 'prod') { 'dr' } else { 'prod' }))
+    $hub = Get-TerraformOutput -Directory $otherDir -Name 'hub_vnet_id'
+    $firewall = Get-TerraformOutput -Directory $otherDir -Name 'firewall_private_ip'
+    $cde = Get-TerraformOutputJson -Directory $otherDir -Name 'cde_address_space'
+    if (-not ($hub -and $firewall -and $cde)) {
+        throw "Outputs hub_vnet_id, firewall_private_ip and cde_address_space not found in '$otherDir'. Apply that stack first (it must be initialised in this checkout)."
+    }
+    $set = @('TF_VAR_peer_hub_vnet_id', 'TF_VAR_peer_firewall_private_ip', 'TF_VAR_peer_cde_prefixes')
+    [Environment]::SetEnvironmentVariable('TF_VAR_peer_hub_vnet_id', $hub, 'Process')
+    [Environment]::SetEnvironmentVariable('TF_VAR_peer_firewall_private_ip', $firewall, 'Process')
+    [Environment]::SetEnvironmentVariable('TF_VAR_peer_cde_prefixes', ('[' + ((@($cde) | ForEach-Object { '"' + $_ + '"' }) -join ',') + ']'), 'Process')
+    if ($Environment -eq 'prod') {
+        $subnet = Get-TerraformOutput -Directory $otherDir -Name 'private_endpoints_subnet_id'
+        if ($subnet) {
+            [Environment]::SetEnvironmentVariable('TF_VAR_dr_private_endpoints_subnet_id', $subnet, 'Process')
+            $set += 'TF_VAR_dr_private_endpoints_subnet_id'
+        }
+    }
+    Write-Ok "Linked to $(Split-Path -Leaf $otherDir): hub $hub, firewall $firewall, prefixes $($env:TF_VAR_peer_cde_prefixes)"
+    return , $set
+}
+
 function ConvertTo-PlainText {
     param([System.Security.SecureString]$Secure)
     [System.Net.NetworkCredential]::new('', $Secure).Password
@@ -201,11 +263,24 @@ function Set-SecretEnvironment {
         }
     }
     if ($PromptForVpnKey -or $VpnSharedKey) {
-        if (-not $VpnSharedKey) { $VpnSharedKey = Read-Host -Prompt 'VPN pre-shared key' -AsSecureString }
-        $plainKey = ConvertTo-PlainText $VpnSharedKey
-        if (-not [string]::IsNullOrEmpty($plainKey)) {
-            [Environment]::SetEnvironmentVariable('TF_VAR_vpn_shared_key', $plainKey, 'Process')
-            $set += 'TF_VAR_vpn_shared_key'
+        if ($Environment -eq 'staging') {
+            # One tunnel per regional gateway, so one key per region.
+            foreach ($region in 'neu', 'weu') {
+                $secureKey = Read-Host -Prompt "VPN pre-shared key for the $($region.ToUpper()) tunnel (Enter to skip)" -AsSecureString
+                $plainRegionKey = ConvertTo-PlainText $secureKey
+                if (-not [string]::IsNullOrEmpty($plainRegionKey)) {
+                    [Environment]::SetEnvironmentVariable("TF_VAR_vpn_shared_key_$region", $plainRegionKey, 'Process')
+                    $set += "TF_VAR_vpn_shared_key_$region"
+                }
+            }
+        }
+        else {
+            if (-not $VpnSharedKey) { $VpnSharedKey = Read-Host -Prompt 'VPN pre-shared key' -AsSecureString }
+            $plainKey = ConvertTo-PlainText $VpnSharedKey
+            if (-not [string]::IsNullOrEmpty($plainKey)) {
+                [Environment]::SetEnvironmentVariable('TF_VAR_vpn_shared_key', $plainKey, 'Process')
+                $set += 'TF_VAR_vpn_shared_key'
+            }
         }
     }
     return , $set
@@ -263,7 +338,7 @@ function Invoke-Check {
         if (Select-String -Path $path -Pattern '00000000-0000-0000-0000-000000000000' -Quiet) {
             Write-Warn 'tfvars still contains the placeholder GUID 00000000-0000-0000-0000-000000000000.'
         }
-        if (Select-String -Path $path -Pattern '^\s*(vm_admin_password|vpn_shared_key)\s*=' -Quiet) {
+        if (Select-String -Path $path -Pattern '^\s*(vm_admin_password|vpn_shared_key\w*)\s*=' -Quiet) {
             Write-Warn 'tfvars sets a secret value. Remove it: secrets are supplied at run time and a value here overrides them.'
         }
     }
@@ -299,6 +374,10 @@ function Invoke-Plan {
     Write-Step "terraform plan ($Environment)"
     $secretNames = Set-SecretEnvironment
     try {
+        if ($LinkRegions) {
+            if ($Environment -eq 'staging') { Write-Warn 'Staging already contains both regions and the link; -LinkRegions is ignored.' }
+            else { $secretNames += Set-PeerEnvironment }
+        }
         Invoke-Terraform -WorkingDirectory $script:EnvDir -Arguments @('init', '-input=false', '-reconfigure')
         Invoke-Terraform -WorkingDirectory $script:EnvDir -Arguments @(
             'plan', '-input=false', "-var-file=$varFilePath", "-out=$script:PlanFile")
@@ -323,6 +402,10 @@ function Invoke-Apply {
         Write-Host "`nApply complete. Next steps:" -ForegroundColor Green
         if ($Environment -eq 'prod') {
             Write-Host '  1. Apply the dr environment, then set deploy_front_door = true and dr_private_link_service_id in the prod tfvars.'
+            Write-Host '     Then link the regions: Plan/Apply dr with -LinkRegions, then prod with -LinkRegions.'
+        }
+        elseif ($Environment -eq 'staging') {
+            Write-Host '  1. Run -Action ApproveFrontDoor -Environment staging, then -Action VpnStatus -Environment staging.'
         }
         else {
             Write-Host '  1. Pass the private_link_service_id output to the prod stack as dr_private_link_service_id.'
@@ -342,13 +425,21 @@ function Invoke-Apply {
 function Invoke-ApproveFrontDoor {
     Write-Step 'Approve Front Door private endpoint connections'
     if (-not (Test-Command 'az')) { throw 'Azure CLI (az) is required.' }
-    $stacks = @(
-        @{ Name = 'North Europe (prod)'; Dir = Join-Path $script:EnvRoot 'prod' },
-        @{ Name = 'West Europe (dr)'; Dir = Join-Path $script:EnvRoot 'dr' }
-    )
+    $stacks = @()
+    if ($Environment -eq 'staging') {
+        $ids = Get-TerraformOutputJson -Directory $script:EnvDir -Name 'private_link_service_ids'
+        if ($ids) {
+            $stacks += @{ Name = 'North Europe (staging)'; Id = $ids.neu }
+            $stacks += @{ Name = 'West Europe (staging)'; Id = $ids.weu }
+        }
+    }
+    else {
+        $stacks += @{ Name = 'North Europe (prod)'; Id = Get-TerraformOutput -Directory (Join-Path $script:EnvRoot 'prod') -Name 'private_link_service_id' }
+        $stacks += @{ Name = 'West Europe (dr)'; Id = Get-TerraformOutput -Directory (Join-Path $script:EnvRoot 'dr') -Name 'private_link_service_id' }
+    }
     $found = 0
     foreach ($stack in $stacks) {
-        $plsId = Get-TerraformOutput -Directory $stack.Dir -Name 'private_link_service_id'
+        $plsId = $stack.Id
         if (-not $plsId) { Write-Warn "$($stack.Name): no private_link_service_id output (stack not applied, or VM not deployed)."; continue }
         $found++
         $pending = Get-PendingConnections -PlsId $plsId
@@ -366,34 +457,91 @@ function Invoke-ApproveFrontDoor {
 }
 
 function Invoke-ShowClientIPs {
-    Write-Step 'Firewall egress IPs for Client A to allow-list'
+    Write-Step 'Firewall egress IPs for Client A (the bank) to allow-list'
     $rows = @()
-    foreach ($e in @('prod', 'dr')) {
-        $dir = Join-Path $script:EnvRoot $e
-        $region = if ($e -eq 'prod') { 'North Europe' } else { 'West Europe' }
-        $ip = Get-TerraformOutput -Directory $dir -Name 'firewall_public_ip'
-        if ($ip) { $rows += [pscustomobject]@{ Region = $region; Address = $ip; Source = 'Azure Firewall primary public IP' } }
-        $tfvars = Join-Path $dir 'terraform.tfvars'
-        if ((Test-Path $tfvars) -and (Test-Command 'az')) {
-            $extraId = Get-TfVarValue -Path $tfvars -Name 'client_a_egress_public_ip_id'
-            if ($extraId) {
-                $extraIp = az network public-ip show --ids $extraId --query ipAddress -o tsv 2>$null
-                if ($LASTEXITCODE -eq 0 -and $extraIp) {
-                    $rows += [pscustomobject]@{ Region = $region; Address = $extraIp.Trim(); Source = 'Reserved IP added to the firewall (client_a_egress_public_ip_id)' }
+    if ($Environment -eq 'staging') {
+        $ips = Get-TerraformOutputJson -Directory $script:EnvDir -Name 'firewall_public_ips'
+        $tfvars = Join-Path $script:EnvDir 'terraform.tfvars'
+        foreach ($pair in @(@('neu', 'North Europe', 'client_a_egress_public_ip_id_neu'), @('weu', 'West Europe', 'client_a_egress_public_ip_id_weu'))) {
+            if ($ips -and $ips.($pair[0])) { $rows += [pscustomobject]@{ Region = $pair[1]; Address = $ips.($pair[0]); Source = 'Azure Firewall primary public IP (staging)' } }
+            if ((Test-Path $tfvars) -and (Test-Command 'az')) {
+                $extraId = Get-TfVarValue -Path $tfvars -Name $pair[2]
+                if ($extraId) {
+                    $extraIp = az network public-ip show --ids $extraId --query ipAddress -o tsv 2>$null
+                    if ($LASTEXITCODE -eq 0 -and $extraIp) {
+                        $rows += [pscustomobject]@{ Region = $pair[1]; Address = $extraIp.Trim(); Source = "Reserved IP added to the firewall ($($pair[2]))" }
+                    }
                 }
             }
         }
     }
-    if ($rows.Count -eq 0) { throw 'No firewall IPs found. Apply the prod (and dr) stacks first.' }
+    else {
+        foreach ($e in @('prod', 'dr')) {
+            $dir = Join-Path $script:EnvRoot $e
+            $region = if ($e -eq 'prod') { 'North Europe' } else { 'West Europe' }
+            $ip = Get-TerraformOutput -Directory $dir -Name 'firewall_public_ip'
+            if ($ip) { $rows += [pscustomobject]@{ Region = $region; Address = $ip; Source = 'Azure Firewall primary public IP' } }
+            $tfvars = Join-Path $dir 'terraform.tfvars'
+            if ((Test-Path $tfvars) -and (Test-Command 'az')) {
+                $extraId = Get-TfVarValue -Path $tfvars -Name 'client_a_egress_public_ip_id'
+                if ($extraId) {
+                    $extraIp = az network public-ip show --ids $extraId --query ipAddress -o tsv 2>$null
+                    if ($LASTEXITCODE -eq 0 -and $extraIp) {
+                        $rows += [pscustomobject]@{ Region = $region; Address = $extraIp.Trim(); Source = 'Reserved IP added to the firewall (client_a_egress_public_ip_id)' }
+                    }
+                }
+            }
+        }
+    }
+    if ($rows.Count -eq 0) { throw "No firewall IPs found. Apply the $(if ($Environment -eq 'staging') { 'staging' } else { 'prod (and dr)' }) stack first." }
     $rows | Format-Table -AutoSize
     Write-Warn 'Azure Firewall chooses among its public IPs, so Client A must allow-list EVERY address above (both regions).'
+    Write-Warn 'A bank call relayed through the other region leaves from that region''s IP, so both regions must be allow-listed.'
     Write-Warn 'This does not pin Client A traffic to the reserved IP. A single fixed source IP needs a separately approved NAT Gateway design.'
+}
+
+function Invoke-VpnStatus {
+    Write-Step 'VPN tunnel status per region (inbound path for Client B / Verifone)'
+    if (-not (Test-Command 'az')) { throw 'Azure CLI (az) is required.' }
+    $gateways = @()
+    if ($Environment -eq 'staging') {
+        $ids = Get-TerraformOutputJson -Directory $script:EnvDir -Name 'vpn_gateway_ids'
+        if ($ids) {
+            $gateways += @{ Region = 'North Europe (staging)'; Id = $ids.neu }
+            $gateways += @{ Region = 'West Europe (staging)'; Id = $ids.weu }
+        }
+    }
+    else {
+        $gateways += @{ Region = 'North Europe (prod)'; Id = Get-TerraformOutput -Directory (Join-Path $script:EnvRoot 'prod') -Name 'vpn_gateway_id' }
+        $gateways += @{ Region = 'West Europe (dr)'; Id = Get-TerraformOutput -Directory (Join-Path $script:EnvRoot 'dr') -Name 'vpn_gateway_id' }
+    }
+    $connectedRegions = @()
+    $checked = 0
+    foreach ($gateway in $gateways) {
+        if (-not $gateway.Id) { Write-Warn "$($gateway.Region): no VPN gateway output (stack not applied, or deploy_vpn_gateway = false)."; continue }
+        $checked++
+        $parts = $gateway.Id -split '/'
+        $json = az network vpn-connection list --subscription $parts[2] --resource-group $parts[4] -o json 2>$null
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($json)) { Write-Bad "$($gateway.Region): could not list VPN connections."; continue }
+        $connections = @($json | ConvertFrom-Json)
+        if ($connections.Count -eq 0) { Write-Warn "$($gateway.Region): gateway exists but no tunnel is configured (set the client VPN device IP and shared key)."; continue }
+        foreach ($c in $connections) {
+            $state = $c.connectionStatus
+            if ($state -eq 'Connected') { Write-Ok "$($gateway.Region): $($c.name) Connected (in $($c.ingressBytesTransferred) B, out $($c.egressBytesTransferred) B)"; $connectedRegions += $gateway.Region }
+            else { Write-Bad "$($gateway.Region): $($c.name) $state" }
+        }
+    }
+    if ($checked -eq 0) { throw 'No VPN gateways found. Apply the stacks first.' }
+    if ($connectedRegions.Count -eq 0) { Write-Warn 'No tunnel is up. Verifone has no inbound path to either region.' }
+    elseif ($connectedRegions.Count -lt $checked) { Write-Warn 'Only one region has a live tunnel. Verifone must be using the other region as its inbound path; this is a failover state, not a healthy dual-tunnel state.' }
+    else { Write-Host "`nBoth regional tunnels are up." -ForegroundColor Green }
+    Write-Warn 'Tunnel state covers the inbound direction only. Outbound to the bank is tested from the app (see docs/architecture.md, directional failover).'
 }
 
 function Invoke-Test {
     Write-Step 'Public endpoint test'
     $target = $Hostname
-    if (-not $target) { $target = Get-TerraformOutput -Directory (Join-Path $script:EnvRoot 'prod') -Name 'front_door_endpoint' }
+    if (-not $target) { $target = Get-TerraformOutput -Directory $(if ($Environment -eq 'staging') { $script:EnvDir } else { Join-Path $script:EnvRoot 'prod' }) -Name 'front_door_endpoint' }
     if (-not $target) { throw 'No host name. Pass -Hostname, or deploy Front Door (deploy_front_door = true) in the prod stack.' }
     $uri = "https://$target$HealthPath"
     Write-Host "  GET $uri"
@@ -432,6 +580,7 @@ try {
         'Apply' { Invoke-Apply }
         'ApproveFrontDoor' { Invoke-ApproveFrontDoor }
         'ShowClientIPs' { Invoke-ShowClientIPs }
+        'VpnStatus' { Invoke-VpnStatus }
         'Test' { Invoke-Test }
     }
 }

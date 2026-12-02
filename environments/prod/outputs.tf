@@ -13,6 +13,11 @@ output "spoke_cde_vnet_id" {
   value       = module.spoke_cde_primary.vnet_id
 }
 
+output "cde_address_space" {
+  description = "North Europe CDE spoke prefixes. Passed to environments/dr as peer_cde_prefixes."
+  value       = var.spoke_cde_address_space_primary
+}
+
 output "sql_server_fqdn" {
   description = "FQDN of the Azure SQL Server (private). Null until the data platform is deployed."
   value       = try(module.sql[0].server_fqdn, null)
